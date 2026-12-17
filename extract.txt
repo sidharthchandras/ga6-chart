@@ -1,4 +1,4 @@
-import os, re, json, time, base64, datetime, subprocess, traceback, winsound
+import os, re, json, time, base64, datetime, subprocess, traceback, winsound, threading
 import requests
 from playwright.sync_api import sync_playwright
 
@@ -194,6 +194,29 @@ def submit(page, link):
     page.wait_for_timeout(5000)
     page.screenshot(path="after_submit.png", full_page=True)
 
+def alert(seconds=40):
+    def run():
+        try:
+            from ctypes import cast, POINTER
+            from comtypes import CLSCTX_ALL
+            from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
+            dev = AudioUtilities.GetSpeakers()
+            vol = getattr(dev, "EndpointVolume", None)
+            if vol is None:
+                iface = dev.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None)
+                vol = cast(iface, POINTER(IAudioEndpointVolume))
+            vol.SetMute(0, None)
+            vol.SetMasterVolumeLevelScalar(1.0, None)
+        except Exception:
+            pass
+        end = time.time() + seconds
+        while time.time() < end:
+            for f in (2500, 1800):
+                try:
+                    winsound.Beep(f, 800)
+                except Exception:
+                    pass
+    threading.Thread(target=run, daemon=True).start()
 
 def handle_open(ctx, page, text):
     log("CHART OPEN - capturing")
@@ -227,6 +250,8 @@ def handle_open(ctx, page, text):
         if not chart_text:
             log("false alarm - chart endpoint says no chart")
             return False
+        log("REAL CHART FOUND")
+        alert()
 
         json.dump(captured, open("captured.json", "w", encoding="utf-8"), indent=2, default=str)
 
