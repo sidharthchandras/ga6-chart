@@ -1,0 +1,341 @@
+import os, re, json, time, base64, datetime, subprocess, traceback, winsound
+import requests
+from playwright.sync_api import sync_playwright
+
+URL = "<CHART_URL>"
+EMAIL = "<ID>"
+MARKER = "No chart currently available"
+NO_CHART = "No chart is currently available"
+BAD = ("Failed to fetch", "Could not load", "Sign in again")
+USER, REPO_NAME = "sidharthchandras", "ga6-chart"
+REPO = os.path.dirname(os.path.abspath(__file__))
+TEST = os.environ.get("TEST") == "1"
+captured = []
+
+
+def log(m):
+    print(datetime.datetime.now().strftime("%H:%M:%S"), m, flush=True)
+
+
+def on_response(r):
+    try:
+        if "json" in (r.headers.get("content-type") or ""):
+            captured.append({"url": r.url, "data": r.json()})
+    except Exception:
+        pass
+
+
+def find_values(o):
+    if isinstance(o, dict):
+        ks = [k for k in o if re.fullmatch(r"D\d+", str(k))]
+        if len(ks) >= 3 and all(isinstance(o[k], (int, float, str)) for k in ks):
+            return {k: o[k] for k in ks}
+        for v in o.values():
+            r = find_values(v)
+            if r:
+                return r
+    elif isinstance(o, list):
+        recs = {}
+        for it in o:
+            if isinstance(it, dict):
+                k = next((it[x] for x in ("id", "code", "key", "label", "name", "date")
+                          if isinstance(it.get(x), str) and re.fullmatch(r"D\d+", it[x])), None)
+                v = next((it[x] for x in ("value", "revenue", "amount", "y", "total")
+                          if isinstance(it.get(x), (int, float, str))), None)
+                if k and v is not None:
+                    recs[k] = v
+        if len(recs) >= 3:
+            return recs
+        for it in o:
+            r = find_values(it)
+            if r:
+                return r
+    return None
+
+
+def find_assignment(o, text):
+    if isinstance(o, dict):
+        for k in ("assignment", "assignment_id", "assignmentId", "id"):
+            if isinstance(o.get(k), str) and not re.fullmatch(r"D\d+", o[k]):
+                return o[k]
+        for v in o.values():
+            r = find_assignment(v, "")
+            if r:
+                return r
+    elif isinstance(o, list):
+        for it in o:
+            r = find_assignment(it, "")
+            if r:
+                return r
+    m = re.search(r"[Aa]ssignment(?:\s*ID)?\s*[:=]?\s*([A-Za-z0-9_-]{3,})", text or "")
+    return m.group(1) if m else None
+
+
+def to_int(v):
+    return int(round(float(str(v).replace(",", "").replace("$", ""))))
+
+
+def extract(pages, text):
+    for c in captured:
+        vals = find_values(c["data"])
+        if vals:
+            a = find_assignment(c["data"], text) or find_assignment(captured, text)
+            return a, {k: to_int(v) for k, v in vals.items()}
+    for pg in pages:
+        for fr in pg.frames:
+            try:
+                d = fr.evaluate("window.chartData || window.data || null")
+                vals = find_values(d) if d else None
+                if vals:
+                    return find_assignment(d, text), {k: to_int(v) for k, v in vals.items()}
+            except Exception:
+                pass
+    return None, None
+
+
+def llm_report(question, chart_text, images):
+    key = os.environ["LLM_API_KEY"]
+    data = json.dumps(captured, default=str)[:20000]
+    prompt = (
+        "You are completing an exam task: read a chart and produce a report.json.\n"
+        "Follow the question's instructions exactly, including the JSON shape, key names and number format. "
+        "If the format is not specified, use {\"assignment\": ID, \"values\": {\"D01\": integer, ...}}.\n"
+        "Use exact values from the data, not estimates. If the only source is the image, "
+        "read each value carefully and use whole numbers. Never invent values.\n"
+        "Reply as a JSON object: {\"report\": {...the exact content of report.json...}, \"notes\": \"short note\"}.\n\n"
+        f"QUESTION PAGE TEXT:\n{question[:8000]}\n\nCHART PAGE TEXT:\n{chart_text[:8000]}\n\n"
+        f"NETWORK JSON:\n{data}"
+    )
+    parts = [{"text": prompt}]
+    for path in images:
+        if os.path.exists(path):
+            b64 = base64.b64encode(open(path, "rb").read()).decode()
+            parts.append({"inline_data": {"mime_type": "image/png", "data": b64}})
+    body = {"contents": [{"parts": parts}],
+            "generationConfig": {"responseMimeType": "application/json", "temperature": 0}}
+    for model in ("gemini-2.5-flash", "gemini-2.5-flash-lite"):
+        try:
+            r = requests.post(
+                f"https://aipipe.org/geminiv1beta/models/{model}:generateContent",
+                headers={"Authorization": "Bearer " + key}, json=body, timeout=40)
+            if r.ok:
+                txt = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+                out = json.loads(txt)
+                json.dump(out, open("llm_report.json", "w", encoding="utf-8"), indent=2)
+                return out.get("report") if isinstance(out, dict) else None
+            log(f"LLM {model} status {r.status_code}")
+        except Exception as e:
+            log(f"LLM {model} failed: {e}")
+    return None
+
+
+def git(*args, check=True, cwd=None):
+    r = subprocess.run(["git", *args], cwd=cwd or REPO, capture_output=True, text=True)
+    if check and r.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)} failed ({r.returncode}): {r.stderr.strip()[:400]}")
+    return r.stdout.strip()
+
+
+def find_repo():
+    cands = [REPO] + [os.path.join(REPO, d) for d in os.listdir(REPO)
+                      if os.path.isdir(os.path.join(REPO, d))]
+    for c in cands:
+        r = subprocess.run(["git", "-C", c, "remote", "get-url", "origin"],
+                           capture_output=True, text=True)
+        if r.returncode == 0 and REPO_NAME in r.stdout:
+            return c
+    raise RuntimeError("ga6-chart repo not found under " + REPO)
+
+
+def publish_report(report):
+    repo = find_repo()
+    with open(os.path.join(repo, "report.json"), "w", encoding="utf-8") as f:
+        json.dump(report, f, indent=2)
+    with open(os.path.join(repo, "README.md"), "w", encoding="utf-8") as f:
+        f.write("# ga6-chart\n\nExtracts chart values with Playwright and publishes report.json.\n")
+    src = open(os.path.abspath(__file__), encoding="utf-8").read()
+    src = src.replace(URL, "<CHART_URL>").replace(EMAIL, "<ID>")
+    src = re.sub(r"quizSign=<REDACTED>&\"' ]+", "quizSign=<REDACTED>", src)
+    with open(os.path.join(repo, "extract.txt"), "w", encoding="utf-8") as f:
+        f.write(src)
+    git("add", "report.json", "README.md", "extract.txt", cwd=repo)
+    git("commit", "-m", "Add report", check=False, cwd=repo)
+    git("push", cwd=repo)
+    sha = git("rev-parse", "HEAD", cwd=repo)
+    return f"https://github.com/{USER}/{REPO_NAME}/blob/{sha}/report.json"
+
+
+def submit(page, link):
+    box = None
+    for getter in (lambda: page.get_by_label(re.compile("permalink", re.I)),
+                   lambda: page.get_by_placeholder(re.compile("permalink|github", re.I))):
+        try:
+            loc = getter()
+            if loc.count():
+                box = loc.first
+                break
+        except Exception:
+            pass
+    if box is None:
+        for sel in ["input[type=url]", "input[type=text]", "textarea", "input:not([type])"]:
+            els = [e for e in page.query_selector_all(sel) if e.is_visible()]
+            if els:
+                box = els[-1]
+                break
+    if box is None:
+        raise RuntimeError("no answer box found")
+    box.fill(link)
+    for name in (re.compile("submit and grade", re.I), re.compile("save all", re.I),
+                 re.compile("^save$", re.I)):
+        b = page.get_by_role("button", name=name).first
+        if b.count():
+            b.click()
+            break
+    page.wait_for_timeout(5000)
+    page.screenshot(path="after_submit.png", full_page=True)
+
+
+def handle_open(ctx, page, text):
+    log("CHART OPEN - capturing")
+    open("question.txt", "w", encoding="utf-8").write(text)
+    open("question.html", "w", encoding="utf-8").write(page.content())
+    page.screenshot(path="question.png", full_page=True)
+    hrefs = page.eval_on_selector_all(
+        "a[href*='questionData']", "els => els.map(e => e.href)")
+    hrefs.sort(key=lambda h: 0 if "night-chart" in h else 1)
+    log(f"chart links: {len(hrefs)}")
+    pages = [page]
+    chart_text = ""
+    cp = None
+    try:
+        for h in hrefs:
+            if cp:
+                cp.close()
+            cp = ctx.new_page()
+            cp.on("response", on_response)
+            cp.goto(h, wait_until="domcontentloaded", timeout=60000)
+            cp.wait_for_timeout(2000)
+            t = cp.inner_text("body")
+            if NO_CHART in t:
+                continue
+            chart_text = t
+            cp.screenshot(path="chart.png", full_page=True)
+            open("chart.html", "w", encoding="utf-8").write(cp.content())
+            open("chart.txt", "w", encoding="utf-8").write(chart_text)
+            pages.append(cp)
+            break
+        if not chart_text:
+            log("false alarm - chart endpoint says no chart")
+            return False
+
+        json.dump(captured, open("captured.json", "w", encoding="utf-8"), indent=2, default=str)
+
+        report = None
+        try:
+            report = llm_report(text, chart_text, ["question.png", "chart.png"])
+        except Exception as e:
+            log(f"LLM step error: {e}")
+        if isinstance(report, str):
+            try:
+                report = json.loads(report)
+            except Exception:
+                report = None
+        if not isinstance(report, dict):
+            report = None
+        if report and isinstance(report.get("values"), dict):
+            try:
+                report["values"] = {k: to_int(v) for k, v in report["values"].items()}
+            except Exception:
+                pass
+        if not report:
+            assignment, values = extract(pages, text + "\n" + chart_text)
+            if values:
+                report = {"assignment": assignment or "", "values": values}
+        if not report:
+            raise RuntimeError("no report produced - see captured.json, chart.png, llm_report.json")
+        log("report keys: " + str(list(report.keys())[:10]))
+
+        link = publish_report(report)
+        log("PUBLISHED " + link)
+        if TEST:
+            log("TEST MODE - not submitting")
+        else:
+            submit(page, link)
+            log("SUBMITTED")
+        for _ in range(20):
+            winsound.Beep(1000, 500)
+        return True
+    finally:
+        if cp:
+            cp.close()
+
+
+def chart_state(text):
+    if MARKER in text:
+        return "closed"
+    if any(b in text for b in BAD):
+        return "error"
+    return "open"
+
+
+def watch(ctx, page):
+    def load():
+        page.goto(URL, wait_until="domcontentloaded", timeout=60000)
+        page.wait_for_timeout(4000)
+
+    def refresh():
+        btn = page.get_by_role("button", name="Refresh status").first
+        if btn.count():
+            btn.click()
+        else:
+            page.reload(wait_until="domcontentloaded", timeout=60000)
+        page.wait_for_timeout(2500)
+
+    load()
+    last_reload = time.time()
+    while True:
+        text = page.inner_text("body")
+        if EMAIL not in text:
+            log("SESSION LOST - run login.py again")
+            return False
+        state = chart_state(text)
+        if state in ("open", "error") or TEST:
+            if state == "error":
+                log("status check failed - trying chart endpoint")
+            if handle_open(ctx, page, text):
+                return True
+            if TEST:
+                return True
+            time.sleep(10)
+            refresh()
+            continue
+        log("no chart yet")
+        time.sleep(30)
+        if time.time() - last_reload > 1800:
+            load()
+            last_reload = time.time()
+        else:
+            refresh()
+
+
+def main():
+    log("repo: " + find_repo())
+    with sync_playwright() as p:
+        ctx = p.chromium.launch_persistent_context("profile", channel="msedge", headless=True)
+        page = ctx.pages[0] if ctx.pages else ctx.new_page()
+        page.on("response", on_response)
+        try:
+            while True:
+                try:
+                    if watch(ctx, page):
+                        break
+                    time.sleep(120)
+                except Exception:
+                    log("error: " + traceback.format_exc()[-700:])
+                    time.sleep(20)
+        finally:
+            ctx.close()
+
+
+if __name__ == "__main__":
+    main()
